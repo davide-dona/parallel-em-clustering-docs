@@ -1,0 +1,165 @@
+\section{Implementation}
+
+The algorithm was implemented in C, inspired by the Python codebase provided in \cite{Azizi2023ParallelEM}.
+The parallelization was achieved using MPI to enable distributed computing across multiple processors, while hybrid parallelization was achieved by integrating OpenMP to exploit multi-threading within each process.
+Additionally, a suite of Python scripts, Bash scripts and Jupyter Notebooks were developed to support systematic validation and analysis of the performance of our implementation.
+
+\subsubsection*{Data generation}
+Synthetic datasets were generated in Python to produce GMM-distributed data points.
+This approach allowed for precise control over key parameters, including the number of samples, dimensionality, and cluster count, as well as the means and variances of each Gaussian component.
+This controlled environment was essential for rigorously testing and validating the correctness and performance of our parallel EM implementation.
+
+It is worth noting that the data generator produces clusters with diagonal covariance matrices, meaning that features within each cluster are uncorrelated.
+The implementation also supports both balanced (equal number of samples per cluster) and unbalanced cluster sizes.
+
+To evaluate clustering accuracy, true cluster labels are generated alongside the data points.
+For each dataset, an additional metadata file is created, containing the relevant generation parameters such as the number of samples, dimensionality, cluster weights, means, and variances.
+This metadata simplifies the initialization of the EM algorithm by providing all necessary information without requiring manual configuration.
+
+\subsubsection*{Accuracy Checks}
+To ensure the correctness of the implementation, particularly during the initial testing phase, we performed extensive validation
+by comparing the outputs of the algorithm against the ground truth labels provided by the data generator.
+Clustering performance was evaluated using permutation-invariant accuracy metrics (using the Python library \texttt{scikit-learn}).
+This approach accounts for the arbitrary labeling inherent in unsupervised learning.
+By resolving label permutations, we could accurately measure how well the algorithm clustered the data points according to their true underlying distributions.
+
+\subsubsection*{Gaussian Density Computation}
+The Gaussian density function was implemented as a diagonal multivariate Gaussian, consistent with the data generation process.
+Crucially, this simplification does not compromise the validity of the parallel performance analysis.
+Since the density function must still be computed for each data point and cluster independently, 
+the parallelization remains effective no matter the covariance structure.
+
+\subsection{Parallel Algorithm Implementation}
+This section details the implementation of the parallel EM algorithm using MPI.
+The pseudocode for both the E-step and M-step is presented, highlighting the specific MPI communication directives and synchronization points employed.
+The complete source code is available in the \href{https://github.com/davide-dona/parallel-em-clustering}{project repository}.
+
+\subsubsection*{Data distribution}
+The dataset, together with its metadata, is initially loaded by the root process (rank 0).
+First, the metadata (number of samples, dimensions, and number of clusters) is broadcast to all processes using \texttt{MPI\_Bcast}.
+Based on this information, each process computes the size of its local workload.
+ 
+The dataset is then partitioned and distributed via \texttt{MPI\_Scatterv}.
+The vector variant (\texttt{v}) is employed here to handle cases where the number of samples $N$ is not perfectly divisible by the number of processes $P$, allowing for uneven chunk sizes.
+After receiving their respective data partition $X_{\text{loc}}$, all processes proceed with the computation in parallel.
+
+At the end of the execution (specifically after the clustering assignment step), each process holds the predicted labels for its local data chunk.
+These local predicted labels are gathered back to the root process using \texttt{MPI\_Gatherv}, in order to be written back to a file for accuracy evaluation.
+
+\subsubsection*{E-step Implementation}
+The E-step is inherently data-parallel and does not require inter-process communication during execution.
+As a result, only minimal modifications to the sequential algorithm (Algorithm \ref{e_step_alg}) were necessary.
+Each process computes the responsibilities for its local data chunk independently, using the current global model parameters.
+
+A key optimization in our implementation is the on-the-fly computation of the log-likelihood during the responsibility normalization loop.
+This avoids a redundant pass over the data, improving cache efficiency.
+\begin{algorithm}[H]
+    \caption{E-step: Computation of Responsibilities}
+    \begin{algorithmic}[1]
+        \Require Local data chunk $X_{\text{loc}} \in \mathbb{R}^{N_{\text{loc}} \times D}$, local parameters $\mu_{k}^{\text{loc}}, \sigma_{k}^{\text{loc}}, \pi_{k}^{\text{loc}}$ for $k=1,\dots,K$
+        \Ensure Local responsibilities $\gamma_{ik}^{\text{loc}}$
+        \For{$i = 1$ to $N_{\text{loc}}$}
+            \State $\text{denom} \gets 0$
+            \For{$k = 1$ to $K$}
+                \State $\gamma_{ik}^{\text{loc}}  \gets \pi_k^{\text{loc}} \cdot \mathcal{N}(X_{\text{loc}}[i] \mid \mu_k^{\text{loc}}, \Sigma_k^{\text{loc}})$ \Comment{Gaussian density using \ref{gaussian_alg}}
+                \State $\text{denom} \gets \text{denom} + \gamma_{ik}$
+            \EndFor
+
+            \For{$k = 1$ to $K$}
+                \State $\gamma_{ik}^{\text{loc}} \gets \gamma_{ik}^{\text{loc}} / \text{denom}$ 
+        \EndFor
+        \EndFor
+    \end{algorithmic}
+    \label{e_step_parallel}
+\end{algorithm}
+
+\subsubsection*{M-step Implementation}
+The M-step is implemented as outlined in Algorithm \ref{parallel_m_step}.
+Each process first initializes local accumulators for the sufficient statistics and computes their partial distribution.
+Upon completion, the local results are aggregated across all processes via \texttt{MPI\_Allreduce}, which was preferred over
+\texttt{MPI\_Reduce} followed by a broadcast, since the combined results were needed by all processes for the subsequent steps.
+Finally, each process updates the model parameters using the aggregated statistics.
+
+\begin{algorithm}[H]
+\caption{Parallel M-step}
+\begin{algorithmic}[1]
+\Require Local data chunk $X_{\text{loc}} \in \mathbb{R}^{N_{\text{loc}} \times D}$, local responsibilities $\gamma^{\text{loc}}_{ik}$
+\Ensure Updated parameters $\mu_k$, $\sigma_k$, $\pi_k$
+
+\State \textbf{Initialize local accumulators:}
+\State $N^{\text{loc}}_k \gets 0$, \quad $\mu^{\text{loc}}_{kd} \gets 0$, \quad $\sigma^{\text{loc}}_{kd} \gets 0$
+
+\Statex
+\State \textbf{Local accumulation of} $N_k^{\text{loc}}$ \textbf{and weighted means} $\mu^{\text{loc}}_{kd}$
+\For{$i = 1$ to $N_{\text{loc}}$}
+    \For{$k = 1$ to $K$}
+        \State $N^{\text{loc}}_k \gets N^{\text{loc}}_k + \gamma^{\text{loc}}_{ik}$
+        \For{$d = 1$ to $D$}
+            \State $\mu^{\text{loc}}_{kd} \gets \mu^{\text{loc}}_{kd} + \gamma^{\text{loc}}_{ik}\, X_{\text{loc}}[i,d]$
+        \EndFor
+    \EndFor
+\EndFor
+\State \textbf{AllReduce for} $N_k$ \textbf{and mean accumulators} $\mu^{acc}_{kd}$
+
+\Statex
+\State \textbf{Finalize means} $\mu_{kd}$
+\For{$k = 1$ to $K$}
+    \If{$N_k \le 0$} \State $N_k \gets \varepsilon$ \EndIf
+    \For{$d = 1$ to $D$}
+        \State $\mu_{kd} \gets \mu^{acc}_{kd} / N_k$
+    \EndFor
+\EndFor
+
+\Statex
+
+\State \textbf{Local accumulation of variance  $\sigma^{\text{loc}}_{kd}$ numerators}
+\For{$i = 1$ to $N_{\text{loc}}$}
+    \For{$k = 1$ to $K$}
+        \For{$d = 1$ to $D$}
+            \State $\sigma^{\text{loc}}_{kd} \gets \sigma^{\text{loc}}_{kd} 
+             + \gamma^{\text{loc}}_{ik} \cdot (X_{\text{loc}}[i,d] - \mu_{kd})^2$
+        \EndFor
+    \EndFor
+\EndFor
+\State \textbf{AllReduce for variance accumulators} $\sigma^{acc}_{kd}$
+\Statex
+\State \textbf{Finalize variances and mixture weights} $\sigma_{kd}$, $\pi_k$
+\For{$k = 1$ to $K$}
+    \For{$d = 1$ to $D$}
+        \State $\sigma_{kd} \gets \sigma^{acc}_{kd} / N_k$
+    \EndFor
+    \State $\pi_k \gets N_k / N$
+\EndFor
+
+\end{algorithmic}
+\label{parallel_m_step}
+\end{algorithm}
+
+\subsection{Hybrid Parallel Algorithm Implementation}
+A hybrid parallel implementation was developed by integrating OpenMP directives into the MPI-based code. 
+Each MPI process spawns multiple threads, reducing the communication overhead and utilizing shared memory.
+We now focus on the specific implementation details of both the E-step and M-step, but we also parallelized the clustering assignment step in a similar manner to the E-step.
+
+\subsubsection*{E-step Implementation}
+The E-step was parallelized using the \texttt{\#pragma omp parallel for} directive to distribute the computation of the responsibilities across multiple threads.
+A \texttt{reduction} clause was required to safely accumulate the log-likelihood, ensuring correctness and avoiding data races during parallel execution.
+A static scheduling strategy was chosen, as the computational workload per data point is uniform, resulting in good load balance and minimal scheduling overhead.
+
+Regarding the Gaussian density computation, we wanted to use the \texttt{\#pragma simd} directive to enable vectorization.
+Theoretically, it would have improved performance by allowing the compiler to generate SIMD instructions for parallel processing of data.
+However, due to incompatibilities with the compiler used by the HPC cluster, we were unable to successfully apply it. 
+
+\subsubsection*{M-step Implementation}
+In the M-step, OpenMP directives were used to parallelize the local accumulation of sufficient statistics.  
+The \texttt{\#pragma omp parallel} directive defines a parallel region, with a static scheduling strategy similar to the E-step.  
+Each thread maintains private accumulators for the cluster counts, weighted means, and variances to avoid data races.  
+After completing the parallel accumulation loops, \texttt{\#pragma omp barrier} directives are used to synchronize threads before aggregating into the local accumulators.  
+
+Because the HPC cluster compiler did not support the vector reduction clause, thread-private accumulators were manually implemented for each sufficient statistic.  
+During the aggregation of $N_k$ and $\mu_{kd}$, the \texttt{\#pragma omp nowait} directive is applied to allow overlapping computation and communication, since these operations were independent.  
+Once local aggregation is complete, the M-step proceeds with the \texttt{MPI\_Allreduce} operation to combine results across all MPI processes, followed by the final parameter updates.
+
+We also experimented with the \texttt{\#pragma omp collapse} directive to parallelize nested loops over clusters and features.  
+However, benchmarking showed negligible performance improvement.  
+This is likely due to the overhead of managing the collapsed loop iterations combined with the relatively small and uneven workload per iteration, which limits the potential benefits of loop collapsing.
+
