@@ -1,0 +1,43 @@
+\documentclass{article}
+
+% Input setup file with packages and custom commands
+\input{setup.tex}
+\pagecolor{white}
+\title{\Huge \textbf{Parallel EM Clustering}\\ \Large{HPC4DS\\a.y. 2025/2026\\University of Trento\\[1cm]}}
+\author{Davide Donà - 264467 \and
+        Andrea Blushi - 264468}
+\date{
+    \MonthName\ \number\year \\[0.5em]
+    \small\textcolor{gray}{\href{https://github.com/davide-dona/parallel-em-clustering}{Code Repository}}
+}
+
+\begin{document}
+
+% Title and table of contents
+
+\maketitle
+\newpage
+
+\pagenumbering{Roman}
+
+\tableofcontents
+\newpage
+
+\pagenumbering{arabic}
+
+% Include chapters
+\input{chapters/Introduction.tex}
+\input{chapters/Parallel_design.tex}
+\input{chapters/Implementation.tex}
+\input{chapters/Scalability.tex}
+
+% Bibliography
+\newpage
+\nocite{*}
+\bibliographystyle{ieeetr} 
+\bibliography{references.bib}
+
+% Appendix
+\include{chapters/Appendix.tex}
+
+\end{document}
