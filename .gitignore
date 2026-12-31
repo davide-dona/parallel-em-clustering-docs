@@ -1,0 +1,6 @@
+# LaTeX build output
+build/
+
+# Local files
+.DS_Store
+.vscode/
